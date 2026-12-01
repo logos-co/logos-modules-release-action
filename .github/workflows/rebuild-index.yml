@@ -23,7 +23,18 @@ on:
           Blank means ubuntu-latest.
         type: string
         default: ""
+      full_rebuild:
+        description: |
+          Re-download and re-verify every package instead of reusing
+          unchanged entries from the published index.
+        type: boolean
+        default: false
   workflow_dispatch:
+    inputs:
+      full_rebuild:
+        description: "Re-download and re-verify every package (skip reusing the published index)."
+        type: boolean
+        default: false
   repository_dispatch:
     types: [rebuild-index]
   schedule:
@@ -33,7 +44,7 @@ on:
 # fans out N per-module releases, each firing a `rebuild-index`
 # repository_dispatch — without this they race to upload index.json
 # to the `index` release and the last writer is nondeterministic.
-# `index.py build` does a full rescan of every release each run, so a
+# `index.py build` rescans the full release list each run, so a
 # newer run strictly supersedes an in-flight one: cancel-in-progress
 # coalesces the burst into one final, authoritative rebuild. (In a
 # reusable workflow `github.repository` is the CALLER's repo, so the
@@ -85,101 +96,238 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: logos-co/logos-modules-release-tool
-          ref: v1.3
+          ref: v1.5
           path: _tool
 
-      # Collect every published `.lgx` URL from the caller's releases.
-      # We deliberately exclude the rolling `index` release (it carries
-      # the catalog itself, not a module) and skip drafts (the index
-      # mustn't advertise an unpublished version).
+      # Collect every published `.lgx` URL (and its sha256 digest + any
+      # Logos Storage CIDs from `sidecar.json`) from the caller's releases.
+      # We exclude the rolling `index` release (it carries the catalog
+      # itself, not a module) and skip drafts.
       #
-      # `--paginate` walks every page; `gh api` honours $GH_TOKEN
-      # automatically.
+      # Releases and their assets are queried via GraphQL in a single
+      # paginated sweep instead of the REST list endpoint (whose inline
+      # `assets` array can be stale/empty for newly published releases —
+      # see commit bbdc528) or N sequential `/releases/{id}/assets` calls
+      # (which took ~3 minutes at 200+ releases). GraphQL `releaseAssets`
+      # is consistent, excludes failed-upload `starter` stubs, and includes
+      # each asset's `digest` (`sha256:<hex>`).
       #
-      # Assets are read per release from `/releases/{id}/assets`, NOT
-      # from the inline `assets` array of the list endpoint. GitHub
-      # serves that inline array inconsistently for recently published
-      # releases (empty on most requests, populated on a few, for
-      # tens of minutes and across delete/re-create), which silently
-      # dropped new versions from the catalog. The per-release endpoint
-      # is consistent. It also returns stubs of failed uploads (state
-      # "starter"), which the inline array hides, so filter on
-      # state == "uploaded" or `index.py build` would 404 on them.
-      #
-      # The filters are byte-stable across re-runs (they rely only on
-      # draft + tag_name + state + name + browser_download_url, in list
-      # order), so a fresh rebuild over an unchanged release set
-      # produces an identical urls.txt.
+      # `sidecar.json` assets (only for releases that actually carry one)
+      # are fetched concurrently in a thread pool and emitted in GraphQL
+      # release order so `urls.txt` stays byte-stable across re-runs.
       #
       # Expected output, one line per package:
-      #   logos:<network>:<cid> ... https://github.com/<repo>/releases/download/<tag>/<package>-<version>.lgx
-      # with one logos: source per network, or, when the release has no CID:
-      #   https://github.com/<repo>/releases/download/<tag>/<package>-<version>.lgx
+      #   sha256:<hex> logos:<network>:<cid> ... https://github.com/<repo>/releases/download/<tag>/<package>-<version>.lgx
+      # with one `logos:` source per network (omitted when the release has
+      # no CID) and `sha256:` omitted only when GitHub reports no digest.
       - name: Collect `.lgx` URLs from this repo's releases
+        id: collect
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          : > lgx.txt
-          gh api \
-            "repos/${{ github.repository }}/releases" --paginate \
-            --jq '
-              .[]
-              | select(.draft != true)
-              | select(.tag_name != "index")
-              | .id
-            ' |
-          while read -r release_id; do
-            gh api \
-              "repos/${{ github.repository }}/releases/${release_id}/assets" --paginate \
-              --jq '
-                .[]
-                | select(.state == "uploaded")
-                | select(.name | endswith(".lgx"))
-                | .browser_download_url
-              ' >> lgx.txt
-          done
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+          from concurrent.futures import ThreadPoolExecutor
 
-          # Loop over the Github assets to add the Storage link when
-          # the CID is available.
-          while read -r lgx_url; do
-            sidecar_url="${lgx_url%/*}/sidecar.json"
+          owner, name = os.environ["REPO"].split("/", 1)
+          query = """
+          query($owner: String!, $name: String!, $endCursor: String) {
+            repository(owner: $owner, name: $name) {
+              releases(first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: DESC}) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  isDraft
+                  tagName
+                  releaseAssets(first: 100) {
+                    pageInfo { hasNextPage }
+                    nodes {
+                      name
+                      downloadUrl
+                      digest
+                    }
+                  }
+                }
+              }
+            }
+          }
+          """
 
-            if ! sidecar=$(curl -fsSL "$sidecar_url"); then
-              echo "::warning::cannot read $sidecar_url, listing $lgx_url without a CID"
-              sidecar=""
-            fi
+          raw = subprocess.check_output(
+              [
+                  "gh", "api", "graphql", "--paginate",
+                  "-f", f"owner={owner}",
+                  "-f", f"name={name}",
+                  "-f", f"query={query}",
+              ],
+              text=True,
+          )
 
-            if [[ -n "$sidecar" ]]; then
-              cid=$(jq -r '.cid' <<<"$sidecar")
+          # `gh api graphql --paginate` outputs one JSON document per page.
+          decoder = json.JSONDecoder()
+          pos = 0
+          releases = []
+          while pos < len(raw):
+              while pos < len(raw) and raw[pos].isspace():
+                  pos += 1
+              if pos >= len(raw):
+                  break
+              page, pos = decoder.raw_decode(raw, pos)
+              nodes = (
+                  page.get("data", {})
+                  .get("repository", {})
+                  .get("releases", {})
+                  .get("nodes", [])
+              )
+              releases.extend(nodes)
 
-              for network in $(jq -r '.networks // [] | .[]' <<<"$sidecar"); do
-                echo -n "logos:$network:$cid " >> urls.txt
-              done
-            fi
+          module_releases = 0
+          entries = []  # (tag, lgx_url, digest, sidecar_url)
+          sidecar_urls = []
+          seen_sidecars = set()
+          for rel in releases:
+              if not rel or rel.get("isDraft") or rel.get("tagName") == "index":
+                  continue
+              module_releases += 1
+              tag = rel.get("tagName", "")
+              assets_conn = rel.get("releaseAssets") or {}
+              if (assets_conn.get("pageInfo") or {}).get("hasNextPage"):
+                  print(
+                      f"::warning::release {tag} has more than 100 assets; "
+                      "some assets may be omitted",
+                      file=sys.stderr,
+                  )
+              assets = [a for a in (assets_conn.get("nodes") or []) if a]
+              sidecar_url = next(
+                  (a["downloadUrl"] for a in assets if a.get("name") == "sidecar.json"),
+                  None,
+              )
+              lgx_assets = [
+                  a for a in assets if (a.get("name") or "").endswith(".lgx")
+              ]
+              for asset in lgx_assets:
+                  entries.append((tag, asset["downloadUrl"], asset.get("digest"), sidecar_url))
+              if lgx_assets and sidecar_url and sidecar_url not in seen_sidecars:
+                  seen_sidecars.add(sidecar_url)
+                  sidecar_urls.append(sidecar_url)
 
-            echo "$lgx_url" >> urls.txt
-          done < lgx.txt
+          def fetch_sidecar(url: str):
+              req = urllib.request.Request(url, headers={"User-Agent": "logos-rebuild-index/1"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except (urllib.error.URLError, OSError, ValueError) as exc:
+                  print(
+                      f"::warning::cannot read {url} ({exc}), listing without a CID",
+                      file=sys.stderr,
+                  )
+                  return None
 
+          sidecars = {}
+          if sidecar_urls:
+              with ThreadPoolExecutor(max_workers=16) as pool:
+                  for url, doc in zip(sidecar_urls, pool.map(fetch_sidecar, sidecar_urls)):
+                      if isinstance(doc, dict):
+                          sidecars[url] = doc
+
+          with open("urls.txt", "w", encoding="utf-8") as out:
+              for tag, lgx_url, digest, sidecar_url in entries:
+                  tokens = []
+                  if isinstance(digest, str) and digest.startswith("sha256:"):
+                      tokens.append(digest)
+                  if sidecar_url is None:
+                      print(
+                          f"::warning::no sidecar.json on {tag}, listing {lgx_url} without a CID",
+                          file=sys.stderr,
+                      )
+                  else:
+                      doc = sidecars.get(sidecar_url) or {}
+                      cid = doc.get("cid")
+                      networks = doc.get("networks") or []
+                      if isinstance(cid, str) and cid and isinstance(networks, list):
+                          for net in networks:
+                              if isinstance(net, str) and net:
+                                  tokens.append(f"logos:{net}:{cid}")
+                  tokens.append(lgx_url)
+                  out.write(" ".join(tokens) + "\n")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  f.write(f"module_releases={module_releases}\n")
+          PY
           echo "::notice::collected $(wc -l < urls.txt) .lgx URL(s) from releases"
 
-      - name: Build index.json
+      # The published index is the cache: `--reuse` keeps every entry whose
+      # URL and sha256 digest are unchanged. Scheduled runs and manual
+      # `full_rebuild` runs skip it and re-verify every package.
+      - name: Download the previous index
+        if: github.event_name != 'schedule' && inputs.full_rebuild != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
+          gh release download index --repo "$REPO" \
+            --pattern index.json --pattern '*.png' --dir _prev \
+            || echo "::notice::no previous index, rebuilding every package"
+
+      - name: Build index.json
+        env:
+          MODULE_RELEASES: ${{ steps.collect.outputs.module_releases }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ -f _prev/index.json ]]; then
+            extra_args+=(--reuse _prev/index.json)
+          fi
+          # Pass --allow-empty only when the repo has no non-draft module
+          # releases at all (fresh catalog, or every module unpublished).
+          # Releases without a collected .lgx (e.g. mid-replacement during a
+          # force republish) still fail the build rather than publishing an
+          # empty catalog over a real one.
+          if [[ "$MODULE_RELEASES" == "0" ]]; then
+            extra_args+=(--allow-empty)
+          fi
           # --icons-dir "" writes icon sidecars BESIDE index.json rather than
           # into an icons/ subdirectory. Release assets are a flat namespace —
           # a slash is not valid in an asset name — so the flat layout is what
           # this transport requires. `icon.path` in the index is resolved
           # relative to the index URL, so clients need no special handling.
-          python3 _tool/index.py build urls.txt -o index.json --icons-dir ""
+          python3 _tool/index.py build urls.txt -o index.json --icons-dir "" "${extra_args[@]}"
           # Small at-a-glance summary in the workflow log.
           jq '{ schemaVersion, repositoryName, packageCount: (.packages | length) }' index.json
-          # find, not `ls | wc -l`: shellcheck SC2012/SC2035, and the
-          # ./ prefix keeps a filename that starts with a dash from being
-          # read as an option.
-          echo "icon sidecars: $(find . -maxdepth 1 -name '*.png' | wc -l)"
+
+          # Stage only index.json plus icons not already published on the
+          # `index` release (content-addressed by sha256). Skipping unchanged
+          # PNGs avoids deleting and re-uploading every icon on each run (and
+          # eliminates the brief 404 window during replacement). Scheduled /
+          # full_rebuild runs have no `_prev/`, so all icons are uploaded to
+          # self-heal any missing asset.
+          mkdir -p _upload
+          cp index.json _upload/index.json
+          total_icons=0
+          staged_icons=0
+          shopt -s nullglob
+          for png in ./*.png; do
+            total_icons=$((total_icons + 1))
+            base="${png#./}"
+            if [[ -f "_prev/$base" ]] && cmp -s "$png" "_prev/$base"; then
+              continue
+            fi
+            cp "$png" "_upload/$base"
+            staged_icons=$((staged_icons + 1))
+          done
+          echo "icon sidecars: ${total_icons} total, ${staged_icons} to upload"
 
       - name: Replace the `index` release asset
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -187,12 +335,7 @@ jobs:
           tag_name: index
           name:     Catalog index (auto-updated)
           body:     "Auto-generated index of every per-module release in this repository."
-          # Icons are content-addressed (<sha256>.png), so re-uploading an
-          # unchanged one is byte-identical and the action replaces in place.
-          # A glob is used rather than a list because the set changes as
-          # modules publish or update artwork.
-          files: |
-            index.json
-            *.png
+          files:    _upload/*
           # `softprops/action-gh-release` updates existing releases with the
-          # same tag, replacing assets in-place. No manual delete needed.
+          # same tag, replacing matching assets in-place while leaving
+          # unchanged icon assets untouched. No manual delete needed.

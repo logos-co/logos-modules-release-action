@@ -278,11 +278,26 @@ root:
 
 ```yaml
 # .github/workflows/rebuild-index.yml
-on: { workflow_dispatch: {}, repository_dispatch: { types: [rebuild-index] } }
+on:
+  workflow_dispatch:
+    inputs:
+      full_rebuild:
+        type: boolean
+        default: false
+  repository_dispatch:
+    types: [rebuild-index]
 jobs:
   rebuild:
     uses: logos-co/logos-modules-release-action/.github/workflows/rebuild-index.yml@v1
+    with:
+      full_rebuild: ${{ inputs.full_rebuild == true }}
 ```
+
+By default `rebuild-index.yml` downloads the published `index` release and
+reuses every package whose URL and `sha256` digest are unchanged, so normal
+runs only download and verify newly published releases. Scheduled runs (every
+6 hours) and runs with `full_rebuild: true` skip reuse and perform a full
+rescan.
 
 ## Signing
 
