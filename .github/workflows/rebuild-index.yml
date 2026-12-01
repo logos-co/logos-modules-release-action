@@ -96,7 +96,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: logos-co/logos-modules-release-tool
-          ref: v1.4
+          ref: v1.5
           path: _tool
 
       # Collect every published `.lgx` URL (and its sha256 digest + any
@@ -121,6 +121,7 @@ jobs:
       # with one `logos:` source per network (omitted when the release has
       # no CID) and `sha256:` omitted only when GitHub reports no digest.
       - name: Collect `.lgx` URLs from this repo's releases
+        id: collect
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -187,12 +188,14 @@ jobs:
               )
               releases.extend(nodes)
 
+          module_releases = 0
           entries = []  # (tag, lgx_url, digest, sidecar_url)
           sidecar_urls = []
           seen_sidecars = set()
           for rel in releases:
               if not rel or rel.get("isDraft") or rel.get("tagName") == "index":
                   continue
+              module_releases += 1
               tag = rel.get("tagName", "")
               assets_conn = rel.get("releaseAssets") or {}
               if (assets_conn.get("pageInfo") or {}).get("hasNextPage"):
@@ -254,6 +257,11 @@ jobs:
                                   tokens.append(f"logos:{net}:{cid}")
                   tokens.append(lgx_url)
                   out.write(" ".join(tokens) + "\n")
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as f:
+                  f.write(f"module_releases={module_releases}\n")
           PY
           echo "::notice::collected $(wc -l < urls.txt) .lgx URL(s) from releases"
 
@@ -273,19 +281,29 @@ jobs:
             || echo "::notice::no previous index, rebuilding every package"
 
       - name: Build index.json
+        env:
+          MODULE_RELEASES: ${{ steps.collect.outputs.module_releases }}
         shell: bash
         run: |
           set -euo pipefail
-          reuse=()
+          extra_args=()
           if [[ -f _prev/index.json ]]; then
-            reuse=(--reuse _prev/index.json)
+            extra_args+=(--reuse _prev/index.json)
+          fi
+          # Pass --allow-empty only when the repo has no non-draft module
+          # releases at all (fresh catalog, or every module unpublished).
+          # Releases without a collected .lgx (e.g. mid-replacement during a
+          # force republish) still fail the build rather than publishing an
+          # empty catalog over a real one.
+          if [[ "$MODULE_RELEASES" == "0" ]]; then
+            extra_args+=(--allow-empty)
           fi
           # --icons-dir "" writes icon sidecars BESIDE index.json rather than
           # into an icons/ subdirectory. Release assets are a flat namespace —
           # a slash is not valid in an asset name — so the flat layout is what
           # this transport requires. `icon.path` in the index is resolved
           # relative to the index URL, so clients need no special handling.
-          python3 _tool/index.py build urls.txt -o index.json --icons-dir "" "${reuse[@]}"
+          python3 _tool/index.py build urls.txt -o index.json --icons-dir "" "${extra_args[@]}"
           # Small at-a-glance summary in the workflow log.
           jq '{ schemaVersion, repositoryName, packageCount: (.packages | length) }' index.json
 
