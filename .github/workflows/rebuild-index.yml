@@ -33,7 +33,7 @@ on:
 # fans out N per-module releases, each firing a `rebuild-index`
 # repository_dispatch — without this they race to upload index.json
 # to the `index` release and the last writer is nondeterministic.
-# `index.py build` does a full rescan of every release each run, so a
+# `index.py build` rescans the full release list each run, so a
 # newer run strictly supersedes an in-flight one: cancel-in-progress
 # coalesces the burst into one final, authoritative rebuild. (In a
 # reusable workflow `github.repository` is the CALLER's repo, so the
@@ -85,7 +85,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: logos-co/logos-modules-release-tool
-          ref: v1.3
+          ref: feat/build-reuse
           path: _tool
 
       # Collect every published `.lgx` URL from the caller's releases.
@@ -112,9 +112,9 @@ jobs:
       # produces an identical urls.txt.
       #
       # Expected output, one line per package:
-      #   logos:<network>:<cid> ... https://github.com/<repo>/releases/download/<tag>/<package>-<version>.lgx
-      # with one logos: source per network, or, when the release has no CID:
-      #   https://github.com/<repo>/releases/download/<tag>/<package>-<version>.lgx
+      #   sha256:<hex> logos:<network>:<cid> ... https://github.com/<repo>/releases/download/<tag>/<package>-<version>.lgx
+      # with one logos: source per network, no logos: source when the
+      # release has no CID, and no sha256: when GitHub reports no digest.
       - name: Collect `.lgx` URLs from this repo's releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -137,14 +137,18 @@ jobs:
                 .[]
                 | select(.state == "uploaded")
                 | select(.name | endswith(".lgx"))
-                | .browser_download_url
+                | "\(.digest // "-") \(.browser_download_url)"
               ' >> lgx.txt
           done
 
           # Loop over the Github assets to add the Storage link when
           # the CID is available.
-          while read -r lgx_url; do
+          while read -r digest lgx_url; do
             sidecar_url="${lgx_url%/*}/sidecar.json"
+
+            if [[ "$digest" == sha256:* ]]; then
+              echo -n "$digest " >> urls.txt
+            fi
 
             if ! sidecar=$(curl -fsSL "$sidecar_url"); then
               echo "::warning::cannot read $sidecar_url, listing $lgx_url without a CID"
@@ -164,16 +168,33 @@ jobs:
 
           echo "::notice::collected $(wc -l < urls.txt) .lgx URL(s) from releases"
 
+      # The published index is the cache: `--reuse` keeps every entry whose
+      # URL and sha256 digest are unchanged. The scheduled run skips it and
+      # re-verifies every package.
+      - name: Download the previous index
+        if: github.event_name != 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          gh release download index --repo "${{ github.repository }}" \
+            --pattern index.json --pattern '*.png' --dir _prev \
+            || echo "::notice::no previous index, rebuilding every package"
+
       - name: Build index.json
         shell: bash
         run: |
           set -euo pipefail
+          reuse=()
+          if [[ -f _prev/index.json ]]; then
+            reuse=(--reuse _prev/index.json)
+          fi
           # --icons-dir "" writes icon sidecars BESIDE index.json rather than
           # into an icons/ subdirectory. Release assets are a flat namespace —
           # a slash is not valid in an asset name — so the flat layout is what
           # this transport requires. `icon.path` in the index is resolved
           # relative to the index URL, so clients need no special handling.
-          python3 _tool/index.py build urls.txt -o index.json --icons-dir ""
+          python3 _tool/index.py build urls.txt -o index.json --icons-dir "" "${reuse[@]}"
           # Small at-a-glance summary in the workflow log.
           jq '{ schemaVersion, repositoryName, packageCount: (.packages | length) }' index.json
           # find, not `ls | wc -l`: shellcheck SC2012/SC2035, and the
