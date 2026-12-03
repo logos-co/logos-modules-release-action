@@ -291,6 +291,9 @@ jobs:
     uses: logos-co/logos-modules-release-action/.github/workflows/rebuild-index.yml@v1
     with:
       full_rebuild: ${{ inputs.full_rebuild == true }}
+    secrets:                                     # optional
+      storage_nodes:    ${{ secrets.STORAGE_NODES }}
+      storage_name_key: ${{ secrets.STORAGE_NAME_KEY }}
 ```
 
 By default `rebuild-index.yml` downloads the published `index` release and
@@ -298,6 +301,17 @@ reuses every package whose URL and `sha256` digest are unchanged, so normal
 runs only download and verify newly published releases. Scheduled runs (every
 6 hours) and runs with `full_rebuild: true` skip reuse and perform a full
 rescan.
+
+With both secrets, each run also uploads `index.json` to the Logos
+Storage nodes and publishes its CID under the name `catalog`:
+
+- `storage_nodes` has the same format as in `release.yml`.
+- `storage_name_key` is the CI's private key for the name. Create it once
+  with `openssl rand -hex 32`.
+- A name record expires 8 hours after it is signed, so each run signs a
+  new one.
+- The run log shows the `nameKey`. It doesn't change as long as the key
+  stays the same.
 
 ## Signing
 
