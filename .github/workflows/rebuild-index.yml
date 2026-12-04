@@ -29,6 +29,13 @@ on:
           unchanged entries from the published index.
         type: boolean
         default: false
+      cache_environment:
+        description: |
+          Environment holding ATTIC_TOKEN_PUBLIC. The build legs enter it on
+          main/master, since a caller can't pass an environment secret's
+          value; it must still pass the secret's name. Blank never enters one.
+        type: string
+        default: ""
     secrets:
       storage_nodes:
         description: |
@@ -45,6 +52,17 @@ on:
           The CI's private key for the catalog name on Logos Storage: one
           line with a secp256k1 private key in hexadecimal, 64 characters.
           Create it with `openssl rand -hex 32`.
+      ATTIC_TOKEN_CI:
+        description: |
+          Push token for the Logos `ci` Attic cache, used on every ref but
+          main/master. Without it that cache is only read.
+        required: false
+      ATTIC_TOKEN_PUBLIC:
+        description: |
+          Push token for the Logos `public` Attic cache, used on main/master.
+          With cache_environment, pass it anyway (empty at the caller): the
+          environment supplies the value, but only for a name passed in.
+        required: false
   workflow_dispatch:
     inputs:
       full_rebuild:
@@ -74,6 +92,9 @@ jobs:
     runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner || 'ubuntu-latest' }}
     permissions:
       contents: write
+    # ATTIC_TOKEN_PUBLIC is an environment secret, whose value a caller can't
+    # pass, so the leg enters the environment itself (main/master only).
+    environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && inputs.cache_environment || '' }}
     env:
       STORAGE_NODES: ${{ secrets.storage_nodes }}
       HAS_NAME_KEY: ${{ secrets.storage_name_key != '' }}
@@ -87,11 +108,14 @@ jobs:
       #      header matches what a maintainer would produce locally.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+      # Pushes the name_record build to the Logos cache.
+      - uses: logos-co/setup-nix-cache-action@c3ebf5b2c9efbae4324a6497db5d0aa2b5163d3b # v1
+        with:
+          attic-token-ci: ${{ secrets.ATTIC_TOKEN_CI }}
+          attic-token-public: ${{ secrets.ATTIC_TOKEN_PUBLIC }}
+
       # Bring `lgx` onto PATH. `index.py` requires it for the
-      # verify/manifest/signature reads it does per package. Same
-      # install pattern as release.yml's release job: Nix reading the
-      # Logos cache (no tokens), then one `nix build` of the package flake.
-      - uses: logos-co/setup-nix-cache-action@781f072122f4df6af0e33a7d355ebd20283e019e # v1.2.0
+      # verify/manifest/signature reads it does per package.
       - name: Set up lgx CLI
         shell: bash
         run: |

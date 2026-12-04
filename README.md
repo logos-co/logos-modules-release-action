@@ -125,7 +125,8 @@ Nix comes from
 [`logos-co/setup-nix-cache-action`](https://github.com/logos-co/setup-nix-cache-action),
 so every job reads the Logos Attic caches (`cache.nix.logos.co`). They are
 public, so this needs no credentials and works in any fork. The build legs
-also push what they build when the caller provides a token:
+of `release.yml` and the rebuild job of `rebuild-index.yml` also push what
+they build when the caller provides a token:
 
 | Ref | Cache | Token |
 | --- | ----- | ----- |
@@ -134,7 +135,7 @@ also push what they build when the caller provides a token:
 
 Logos keeps `ATTIC_TOKEN_PUBLIC` in each repo's `public-cache`
 environment. A caller can't pass an environment secret's value, so name the
-environment with `cache_environment`. The build legs then enter it on
+environment with `cache_environment`. These jobs then enter it on
 `main`/`master`. Still pass `ATTIC_TOKEN_PUBLIC`, even though it is empty
 where you call from: a called job only gets an environment secret whose
 name its caller passed.
