@@ -462,6 +462,7 @@ jobs:
           record=$(jq -r .record <<<"$signed")
 
           # Call refresh to propagate the record in the network.
+          accepted=0
           for network in $(jq -r 'keys[]' <<<"$STORAGE_NODES"); do
             for endpoint in $(jq -r ".[\"$network\"][]" <<<"$STORAGE_NODES"); do
               if ! got=$(curl --fail-with-body -sS --max-time 60 \
@@ -470,8 +471,16 @@ jobs:
                               --data "$record" \
                               "$endpoint/api/storage/v1/names/$name_key/refresh" 2>&1); then
                 echo "::warning::$network: a storage node refused the name record: $got"
+                continue
               fi
+
+              accepted=$((accepted + 1))
             done
           done
+
+          if [[ "$accepted" -eq 0 ]]; then
+            echo "::warning::No storage node accepted the name record. The catalog name is not refreshed."
+            exit 0
+          fi
 
           echo "::notice::index.json is $CID on Logos Storage, under the name key $name_key"
