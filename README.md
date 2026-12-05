@@ -287,6 +287,8 @@ on:
         default: false
   repository_dispatch:
     types: [rebuild-index]
+  schedule:
+    - cron: '17 */6 * * *'
 jobs:
   rebuild:
     uses: logos-co/logos-modules-release-action/.github/workflows/rebuild-index.yml@v1
