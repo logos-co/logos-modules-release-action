@@ -383,6 +383,10 @@ jobs:
           # same tag, replacing matching assets in-place while leaving
           # unchanged icon assets untouched. No manual delete needed.
 
+      - name: Check the storage secrets
+        if: (env.STORAGE_NODES != '') != (env.HAS_NAME_KEY == 'true')
+        run: echo "::notice::The index is published on Logos Storage only when both storage_nodes and storage_name_key are set."
+
       # Bring `name_record` onto PATH, the same way as `lgx`
       - name: Set up name_record
         id: name-record
