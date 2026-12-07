@@ -294,7 +294,10 @@ jobs:
     uses: logos-co/logos-modules-release-action/.github/workflows/rebuild-index.yml@v1
     with:
       full_rebuild: ${{ inputs.full_rebuild == true }}
+      cache_environment: public-cache
     secrets:                                     # optional
+      ATTIC_TOKEN_CI: ${{ secrets.ATTIC_TOKEN_CI }}
+      ATTIC_TOKEN_PUBLIC: ${{ secrets.ATTIC_TOKEN_PUBLIC }}
       storage_nodes:    ${{ secrets.STORAGE_NODES }}
       storage_name_key: ${{ secrets.STORAGE_NAME_KEY }}
 ```

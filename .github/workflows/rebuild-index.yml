@@ -31,9 +31,10 @@ on:
         default: false
       cache_environment:
         description: |
-          Environment holding ATTIC_TOKEN_PUBLIC. The build legs enter it on
-          main/master, since a caller can't pass an environment secret's
-          value; it must still pass the secret's name. Blank never enters one.
+          Environment holding ATTIC_TOKEN_PUBLIC. The job enters it on
+          main/master, because a caller can't pass the value of an environment
+          secret. The caller must still pass the secret's name. Blank never
+          enters one.
         type: string
         default: ""
     secrets:
@@ -93,7 +94,7 @@ jobs:
     permissions:
       contents: write
     # ATTIC_TOKEN_PUBLIC is an environment secret, whose value a caller can't
-    # pass, so the leg enters the environment itself (main/master only).
+    # pass, so the job enters the environment itself (main/master only).
     environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && inputs.cache_environment || '' }}
     env:
       STORAGE_NODES: ${{ secrets.storage_nodes }}
@@ -108,7 +109,8 @@ jobs:
       #      header matches what a maintainer would produce locally.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      # Pushes the name_record build to the Logos cache.
+      # Sets up Nix with the Logos cache: lgx and name_record are built with
+      # it, and the name_record build is pushed to it.
       - uses: logos-co/setup-nix-cache-action@781f072122f4df6af0e33a7d355ebd20283e019e # v1.2.0
         with:
           attic-token-ci: ${{ secrets.ATTIC_TOKEN_CI }}
@@ -436,7 +438,7 @@ jobs:
               if [[ -z "$cid" ]]; then
                 cid="$got"
               elif [[ "$got" != "$cid" ]]; then
-                echo "::error::A $network storage node answered $got but another node answered $cid, the CID should be the same across the networks."
+                echo "::error::A $network storage node answered $got, but another node answered $cid. The CID should be the same across the networks."
                 exit 1
               fi
             done
