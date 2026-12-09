@@ -451,6 +451,7 @@ jobs:
           echo "cid=$cid" >> "$GITHUB_OUTPUT"
 
       - name: Refresh the catalog name
+        id: refresh
         if: >-
           steps.name-record.outcome == 'success'
           && steps.name-key.outcome == 'success'
@@ -486,7 +487,15 @@ jobs:
 
           if [[ "$accepted" -eq 0 ]]; then
             echo "::warning::No storage node accepted the name record. The catalog name is not refreshed."
-            exit 0
+            exit 1
           fi
 
           echo "::notice::index.json is $CID on Logos Storage, under the name key $name_key"
+
+      # The name record expires 8 hours after signing: a refresh that didn't
+      # happen must show, though the GitHub index above is already published.
+      - name: Fail when the catalog name was not refreshed
+        if: env.STORAGE_NODES != '' && env.HAS_NAME_KEY == 'true' && steps.refresh.outcome != 'success'
+        run: |
+          echo "::error::The catalog name was not refreshed on Logos Storage. It expires 8 hours after its last refresh."
+          exit 1
