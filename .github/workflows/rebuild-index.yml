@@ -397,7 +397,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          nix build github:logos-storage/logos-storage-nim/86640bfa14d309d7b7cbb368bc00af030a752efc#name_record \
+          nix build github:logos-storage/logos-storage-nim/v0.6.1#name_record \
             --out-link "$RUNNER_TEMP/name-record-tool"
           echo "$RUNNER_TEMP/name-record-tool/bin" >> "$GITHUB_PATH"
 
