@@ -29,6 +29,41 @@ on:
           unchanged entries from the published index.
         type: boolean
         default: false
+      cache_environment:
+        description: |
+          Environment holding ATTIC_TOKEN_PUBLIC. The job enters it on
+          main/master, because a caller can't pass the value of an environment
+          secret. The caller must still pass the secret's name. Blank never
+          enters one.
+        type: string
+        default: ""
+    secrets:
+      storage_nodes:
+        description: |
+          Logos Storage nodes to upload index.json to, as a JSON object
+          keyed by network, the same as in release.yml:
+
+            {
+              "logos.test": ["https://storage-node-1", "https://storage-node-2"],
+              "logos.dev":  ["https://storage-node-3"]
+            }
+        required: false
+      storage_name_key:
+        description: |
+          The CI's private key for the catalog name on Logos Storage: one
+          line with a secp256k1 private key in hexadecimal, 64 characters.
+          Create it with `openssl rand -hex 32`.
+      ATTIC_TOKEN_CI:
+        description: |
+          Push token for the Logos `ci` Attic cache, used on every ref but
+          main/master. Without it that cache is only read.
+        required: false
+      ATTIC_TOKEN_PUBLIC:
+        description: |
+          Push token for the Logos `public` Attic cache, used on main/master.
+          With cache_environment, pass it anyway (empty at the caller): the
+          environment supplies the value, but only for a name passed in.
+        required: false
   workflow_dispatch:
     inputs:
       full_rebuild:
@@ -58,6 +93,12 @@ jobs:
     runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner || 'ubuntu-latest' }}
     permissions:
       contents: write
+    # ATTIC_TOKEN_PUBLIC is an environment secret, whose value a caller can't
+    # pass, so the job enters the environment itself (main/master only).
+    environment: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && inputs.cache_environment || '' }}
+    env:
+      STORAGE_NODES: ${{ secrets.storage_nodes }}
+      HAS_NAME_KEY: ${{ secrets.storage_name_key != '' }}
     steps:
       # Caller-repo checkout. Two reasons:
       #   1. softprops/action-gh-release is friendlier when invoked from
@@ -68,11 +109,15 @@ jobs:
       #      header matches what a maintainer would produce locally.
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      # Bring `lgx` onto PATH. `index.py` requires it for the
-      # verify/manifest/signature reads it does per package. Same
-      # install pattern as release.yml's release job: Nix reading the
-      # Logos cache (no tokens), then one `nix build` of the package flake.
+      # Sets up Nix with the Logos cache: lgx and name_record are built with
+      # it, and the name_record build is pushed to it.
       - uses: logos-co/setup-nix-cache-action@781f072122f4df6af0e33a7d355ebd20283e019e # v1.2.0
+        with:
+          attic-token-ci: ${{ secrets.ATTIC_TOKEN_CI }}
+          attic-token-public: ${{ secrets.ATTIC_TOKEN_PUBLIC }}
+
+      # Bring `lgx` onto PATH. `index.py` requires it for the
+      # verify/manifest/signature reads it does per package.
       - name: Set up lgx CLI
         shell: bash
         run: |
@@ -339,3 +384,118 @@ jobs:
           # `softprops/action-gh-release` updates existing releases with the
           # same tag, replacing matching assets in-place while leaving
           # unchanged icon assets untouched. No manual delete needed.
+
+      - name: Check the storage secrets
+        if: (env.STORAGE_NODES != '') != (env.HAS_NAME_KEY == 'true')
+        run: echo "::notice::The index is published on Logos Storage only when both storage_nodes and storage_name_key are set."
+
+      # Bring `name_record` onto PATH, the same way as `lgx`
+      - name: Set up name_record
+        id: name-record
+        if: env.STORAGE_NODES != '' && env.HAS_NAME_KEY == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix build github:logos-storage/logos-storage-nim/v0.6.1#name_record \
+            --out-link "$RUNNER_TEMP/name-record-tool"
+          echo "$RUNNER_TEMP/name-record-tool/bin" >> "$GITHUB_PATH"
+
+      - name: Write the name key
+        id: name-key
+        if: env.STORAGE_NODES != '' && env.HAS_NAME_KEY == 'true'
+        continue-on-error: true
+        env:
+          NAME_KEY: ${{ secrets.storage_name_key }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$NAME_KEY" > "$RUNNER_TEMP/name.key"
+          chmod 600 "$RUNNER_TEMP/name.key"
+
+      - name: Upload index.json to the storage nodes
+        id: upload
+        if: env.STORAGE_NODES != '' && env.HAS_NAME_KEY == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          cid=""
+
+          # The same upload as the .lgx in release.yml.
+          for network in $(jq -r 'keys[]' <<<"$STORAGE_NODES"); do
+            for endpoint in $(jq -r ".[\"$network\"][]" <<<"$STORAGE_NODES"); do
+              if ! got=$(curl --fail-with-body -sS --max-time 60 \
+                              -X POST \
+                              -H 'Content-Type: application/octet-stream' \
+                              -H 'Content-Disposition: attachment; filename="index.json"' \
+                              --data-binary @index.json \
+                              "$endpoint/api/storage/v1/data" 2>&1); then
+                echo "::warning::$network: a storage node refused index.json: $got"
+                continue
+              fi
+
+              if [[ -z "$cid" ]]; then
+                cid="$got"
+              elif [[ "$got" != "$cid" ]]; then
+                echo "::error::A $network storage node answered $got, but another node answered $cid. The CID should be the same across the networks."
+                exit 1
+              fi
+            done
+          done
+
+          if [[ -z "$cid" ]]; then
+            echo "::warning::No storage node accepted index.json. The catalog name is not refreshed."
+          fi
+
+          echo "cid=$cid" >> "$GITHUB_OUTPUT"
+
+      - name: Refresh the catalog name
+        id: refresh
+        if: >-
+          steps.name-record.outcome == 'success'
+          && steps.name-key.outcome == 'success'
+          && steps.upload.outputs.cid != ''
+        continue-on-error: true
+        shell: bash
+        env:
+          CID: ${{ steps.upload.outputs.cid }}
+        run: |
+          set -euo pipefail
+
+          # Call the name record tool to generate the signed record and its name key
+          signed=$(name_record --key-file "$RUNNER_TEMP/name.key" --label catalog --cid "$CID")
+          name_key=$(jq -r .nameKey <<<"$signed")
+          record=$(jq -r .record <<<"$signed")
+
+          # Call refresh to propagate the record in the network.
+          accepted=0
+          for network in $(jq -r 'keys[]' <<<"$STORAGE_NODES"); do
+            for endpoint in $(jq -r ".[\"$network\"][]" <<<"$STORAGE_NODES"); do
+              if ! got=$(curl --fail-with-body -sS --max-time 60 \
+                              -X POST \
+                              -H 'Content-Type: text/plain' \
+                              --data "$record" \
+                              "$endpoint/api/storage/v1/names/$name_key/refresh" 2>&1); then
+                echo "::warning::$network: a storage node refused the name record: $got"
+                continue
+              fi
+
+              accepted=$((accepted + 1))
+            done
+          done
+
+          if [[ "$accepted" -eq 0 ]]; then
+            echo "::warning::No storage node accepted the name record. The catalog name is not refreshed."
+            exit 1
+          fi
+
+          echo "::notice::index.json is $CID on Logos Storage, under the name key $name_key"
+
+      # The name record expires 8 hours after signing: a refresh that didn't
+      # happen must show, though the GitHub index above is already published.
+      - name: Fail when the catalog name was not refreshed
+        if: env.STORAGE_NODES != '' && env.HAS_NAME_KEY == 'true' && steps.refresh.outcome != 'success'
+        run: |
+          echo "::error::The catalog name was not refreshed on Logos Storage. It expires 8 hours after its last refresh."
+          exit 1

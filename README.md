@@ -125,7 +125,8 @@ Nix comes from
 [`logos-co/setup-nix-cache-action`](https://github.com/logos-co/setup-nix-cache-action),
 so every job reads the Logos Attic caches (`cache.nix.logos.co`). They are
 public, so this needs no credentials and works in any fork. The build legs
-also push what they build when the caller provides a token:
+of `release.yml` and the rebuild job of `rebuild-index.yml` also push what
+they build when the caller provides a token:
 
 | Ref | Cache | Token |
 | --- | ----- | ----- |
@@ -134,7 +135,7 @@ also push what they build when the caller provides a token:
 
 Logos keeps `ATTIC_TOKEN_PUBLIC` in each repo's `public-cache`
 environment. A caller can't pass an environment secret's value, so name the
-environment with `cache_environment`. The build legs then enter it on
+environment with `cache_environment`. These jobs then enter it on
 `main`/`master`. Still pass `ATTIC_TOKEN_PUBLIC`, even though it is empty
 where you call from: a called job only gets an environment secret whose
 name its caller passed.
@@ -286,11 +287,19 @@ on:
         default: false
   repository_dispatch:
     types: [rebuild-index]
+  schedule:
+    - cron: '17 */6 * * *'
 jobs:
   rebuild:
     uses: logos-co/logos-modules-release-action/.github/workflows/rebuild-index.yml@v1
     with:
       full_rebuild: ${{ inputs.full_rebuild == true }}
+      cache_environment: public-cache
+    secrets:                                     # optional
+      ATTIC_TOKEN_CI: ${{ secrets.ATTIC_TOKEN_CI }}
+      ATTIC_TOKEN_PUBLIC: ${{ secrets.ATTIC_TOKEN_PUBLIC }}
+      storage_nodes:    ${{ secrets.STORAGE_NODES }}
+      storage_name_key: ${{ secrets.STORAGE_NAME_KEY }}
 ```
 
 By default `rebuild-index.yml` downloads the published `index` release and
@@ -298,6 +307,17 @@ reuses every package whose URL and `sha256` digest are unchanged, so normal
 runs only download and verify newly published releases. Scheduled runs (every
 6 hours) and runs with `full_rebuild: true` skip reuse and perform a full
 rescan.
+
+With both secrets, each run also uploads `index.json` to the Logos
+Storage nodes and publishes its CID under the name `catalog`:
+
+- `storage_nodes` has the same format as in `release.yml`.
+- `storage_name_key` is the CI's private key for the name. Create it once
+  with `openssl rand -hex 32`.
+- A name record expires 8 hours after it is signed, so each run signs a
+  new one.
+- The run log shows the `nameKey`. It doesn't change as long as the key
+  stays the same.
 
 ## Signing
 
