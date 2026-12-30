@@ -61,6 +61,26 @@ on:
         # packages.x86_64-windows has anything to build there. macOS Intel
         # has no runner family at all.
         default: "darwin-arm64,linux-amd64,linux-arm64"
+      require_all_variants:
+        description: |
+          Refuse a missing, failed or cancelled requested variant, or an
+          incomplete merged manifest, before signing or publishing.
+          Default false preserves the existing partial-release behavior.
+        type: boolean
+        default: false
+      publish_environment:
+        description: |
+          Optional environment for the publish job (not the build jobs).
+          Store the inline signing_key as an environment secret and
+          configure deployment branch/reviewer protections there.
+        type: string
+        default: ""
+      expected_signer_did:
+        description: |
+          Optional required signer DID for the final LGX. A missing or
+          different signature refuses publishing.
+        type: string
+        default: ""
       signing_mode:
         description: "One of: none, inline, external."
         type: string
@@ -365,6 +385,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          REQUIRE_ALL: ${{ inputs.require_all_variants }}
+          REQUESTED: ${{ steps.meta.outputs.variants }}
+          EXPECTED_SIGNER: ${{ inputs.expected_signer_did }}
         run: |
           set -euo pipefail
           if [[ "${{ inputs.skip_if_published }}" != "true" ]]; then
@@ -377,6 +400,22 @@ jobs:
             has_lgx=$(jq '[.assets[]?.name | select(endswith(".lgx"))] | length' <<<"$rel")
             has_side=$(jq '[.assets[]?.name | select(. == "sidecar.json")] | length' <<<"$rel")
             if [[ "${has_lgx:-0}" -gt 0 && "${has_side:-0}" -gt 0 ]]; then
+              if [[ "$REQUIRE_ALL" == true || -n "$EXPECTED_SIGNER" ]]; then
+                # Verify the existing sidecar before treating it as an
+                # idempotent skip. This is metadata, not package verification.
+                side=$(gh release download "$tag" --repo "$GH_REPO" --pattern sidecar.json --output -)
+                if [[ "$REQUIRE_ALL" == true ]]; then
+                  jq -e --argjson requested "$REQUESTED" '
+                    (.builtVariants | sort) == ($requested | sort)
+                    and (.manifest.main | keys | sort) == ($requested | sort)
+                    and (.missingVariants == [])
+                  ' <<<"$side" >/dev/null || { echo "::error::existing release is missing a required variant"; exit 1; }
+                fi
+                if [[ -n "$EXPECTED_SIGNER" ]]; then
+                  jq -e --arg did "$EXPECTED_SIGNER" '.signature.did == $did' <<<"$side" >/dev/null \
+                    || { echo "::error::existing release names another signer"; exit 1; }
+                fi
+              fi
               echo "::notice::${tag} already published (.lgx + sidecar present) — skipping build"
               echo "already_published=true" >> "$GITHUB_OUTPUT"
               exit 0
@@ -413,6 +452,7 @@ jobs:
         env:
           MODULE_PATH: ${{ inputs.module_path }}
           REQUESTED: ${{ steps.meta.outputs.variants }}
+          REQUIRE_ALL: ${{ inputs.require_all_variants }}
         run: |
           set -euo pipefail
           cd "$MODULE_PATH"
@@ -431,6 +471,10 @@ jobs:
              | [ $requested[] | select(. as $v | $exposed | index($sys[$v])) ]')
           dropped=$(jq -cn --argjson requested "$REQUESTED" --argjson kept "$filtered" '$requested - $kept')
           if [[ "$dropped" != "[]" ]]; then
+            if [[ "$REQUIRE_ALL" == true ]]; then
+              echo "::error::missing required flake variant(s): $dropped"
+              exit 1
+            fi
             echo "::notice::skipping requested variant(s) the flake does not expose: $(jq -r 'join(", ")' <<<"$dropped")"
           fi
           if [[ "$filtered" == "[]" ]]; then
@@ -639,7 +683,9 @@ jobs:
       always()
       && needs.setup.result == 'success'
       && needs.setup.outputs.already_published != 'true'
+      && (!inputs.require_all_variants || needs.build.result == 'success')
     runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner || 'ubuntu-latest' }}
+    environment: ${{ inputs.publish && inputs.publish_environment || '' }}
     permissions:
       contents: write
     env:
@@ -675,6 +721,10 @@ jobs:
       - name: Merge per-variant .lgx files
         id: merge
         shell: bash
+        env:
+          REQUIRE_ALL: ${{ inputs.require_all_variants }}
+          REQUESTED: ${{ needs.setup.outputs.requested_variants }}
+          BUILD_RESULT: ${{ needs.build.result }}
         run: |
           set -euo pipefail
           # `find` (not a shell glob) so an empty match yields zero
@@ -686,6 +736,33 @@ jobs:
           name="${{ needs.setup.outputs.module_name }}"
           ver="${{ needs.setup.outputs.version }}"
           out="$GITHUB_WORKSPACE/${name}-${ver}.lgx"
+
+          if [[ "$REQUIRE_ALL" == true ]]; then
+            if [[ "$BUILD_RESULT" != success ]]; then
+              echo "::error::required variant build outcome: $BUILD_RESULT"
+              exit 1
+            fi
+            # Require exact artifact paths, not just the count or a suffix
+            # that a different module could coincidentally share.
+            actual=$(printf '%s\n' "${variants[@]}" | jq -Rsc 'split("\n") | map(select(length > 0)) | sort')
+            expected=$(jq -c --arg name "$name" '
+              map("_per-variant/lgx-" + $name + "-" + . + "/" + $name + "-" + . + ".lgx") | sort
+            ' <<<"$REQUESTED")
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::required variant artifacts missing, extra or misplaced"
+              exit 1
+            fi
+            for variant in $(jq -r '.[]' <<<"$REQUESTED"); do
+              file="_per-variant/lgx-$name-$variant/$name-$variant.lgx"
+              lgx verify "$file"
+              lgx manifest "$file" --json | jq -e --arg n "$name" --arg v "$ver" --arg p "$variant" '
+                .name == $n and .version == $v and (.main | keys) == [$p]
+                and (.hashes["variants/" + $p] | type == "string" and test("^[0-9a-f]{64}$"))
+              ' >/dev/null || { echo "::error::invalid required variant package: $variant"; exit 1; }
+              sig=$(lgx signature "$file")
+              [[ -z "$sig" ]] || { echo "::error::unexpected signed build artifact"; exit 1; }
+            done
+          fi
 
           case ${#variants[@]} in
             0)
@@ -727,6 +804,35 @@ jobs:
       - name: Verify merged package (pre-sign)
         run: lgx verify "${{ steps.merge.outputs.lgx }}"
 
+      - name: Require complete unsigned variant manifest
+        if: inputs.require_all_variants
+        shell: bash
+        env:
+          REQUESTED: ${{ needs.setup.outputs.requested_variants }}
+          LGX_PATH: ${{ steps.merge.outputs.lgx }}
+          MODULE_NAME: ${{ needs.setup.outputs.module_name }}
+          MODULE_VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest=$(lgx manifest "$LGX_PATH" --json | jq -S .)
+          jq -e --argjson requested "$REQUESTED" --arg n "$MODULE_NAME" --arg v "$MODULE_VERSION" '
+            .name == $n and .version == $v and
+            (.main | keys | sort) == ($requested | sort)
+            and ([.hashes | keys[] | select(startswith("variants/"))] | sort)
+              == ($requested | map("variants/" + .) | sort)
+          ' <<<"$manifest" >/dev/null
+          for variant in $(jq -r '.[]' <<<"$REQUESTED"); do
+            file="_per-variant/lgx-$MODULE_NAME-$variant/$MODULE_NAME-$variant.lgx"
+            leaf=$(lgx manifest "$file" --json | jq -er --arg p "$variant" '.hashes["variants/" + $p]')
+            main=$(lgx manifest "$file" --json | jq -er --arg p "$variant" '.main[$p]')
+            jq -e --arg p "$variant" --arg leaf "$leaf" --arg main "$main" '
+              .hashes["variants/" + $p] == $leaf and .main[$p] == $main
+            ' <<<"$manifest" >/dev/null || { echo "::error::merged variant differs from build: $variant"; exit 1; }
+          done
+          sig=$(lgx signature "$LGX_PATH")
+          [[ -z "$sig" ]] || { echo "::error::merged build is not unsigned"; exit 1; }
+          printf '%s\n' "$manifest" > "$RUNNER_TEMP/strict-release-manifest.json"
+
       # Build-only check: offer the merged (unsigned) package as a
       # downloadable PR artifact and stop here — the publish steps below
       # are all gated off. `<module>-<version>.lgx` is unique per module,
@@ -749,6 +855,7 @@ jobs:
             echo "::error::signing_mode=inline but signing_key secret is empty"; exit 1
           fi
           tmpd=$(mktemp -d)
+          trap 'rm -rf "$tmpd"' EXIT
           printf '%s' "$SIGNING_KEY" > "$tmpd/release.jwk"
           chmod 600 "$tmpd/release.jwk"
           lgx sign "${{ steps.merge.outputs.lgx }}" --key release --keys-dir "$tmpd"
@@ -785,6 +892,27 @@ jobs:
           fi
           if [[ -f "$LGX_SIGNED_OUT" ]]; then mv "$LGX_SIGNED_OUT" "$LGX_PATH"; fi
           lgx verify "$LGX_PATH"
+
+      - name: Verify final release manifest and expected signer
+        if: inputs.publish && (inputs.require_all_variants || inputs.expected_signer_did != '')
+        shell: bash
+        env:
+          REQUIRE_ALL: ${{ inputs.require_all_variants }}
+          EXPECTED_SIGNER: ${{ inputs.expected_signer_did }}
+          LGX_PATH: ${{ steps.merge.outputs.lgx }}
+        run: |
+          set -euo pipefail
+          lgx verify "$LGX_PATH"
+          if [[ "$REQUIRE_ALL" == true ]]; then
+            lgx manifest "$LGX_PATH" --json | jq -S . > "$RUNNER_TEMP/strict-signed-manifest.json"
+            cmp -s "$RUNNER_TEMP/strict-release-manifest.json" "$RUNNER_TEMP/strict-signed-manifest.json" \
+              || { echo "::error::signing changed the reviewed complete manifest"; exit 1; }
+          fi
+          if [[ -n "$EXPECTED_SIGNER" ]]; then
+            sig=$(lgx signature "$LGX_PATH")
+            jq -e --arg did "$EXPECTED_SIGNER" '.did == $did' <<<"$sig" >/dev/null \
+              || { echo "::error::missing or wrong release signer"; exit 1; }
+          fi
 
       - name: Upload to the storage nodes
         id: seed

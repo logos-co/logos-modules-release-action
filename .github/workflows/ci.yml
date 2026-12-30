@@ -30,6 +30,9 @@ jobs:
           tar -xzf actionlint.tar.gz actionlint
           ./actionlint -color
 
+      - name: Test strict release shell gates
+        run: python3 -m unittest discover -s tests -v
+
       - name: yamllint
         run: |
           set -euo pipefail

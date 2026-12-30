@@ -93,6 +93,35 @@ whole module. Which variants made it is recorded in the sidecar as
 `builtVariants` / `missingVariants` (the latter being exposed-but-failed
 variants, not ones the module never offered).
 
+### Strict releases with protected inline signing
+
+Set `require_all_variants: true` to reject a requested variant missing at setup, a failed or
+cancelled build leg, or a missing/mismatched per-variant artifact before signing or publishing.
+The default remains false for existing consumers. In strict mode, signing must preserve the complete
+merged manifest. With `expected_signer_did`, a missing or different signer also refuses publication.
+On the already-published skip path, the sidecar must describe the complete requested set and expected
+signer; callers requiring independent verification of an existing release should also verify its LGX.
+
+For a catalog with a dedicated release key, use `publish_environment` to select a GitHub environment
+on the **release** job, not the build runners. Restrict its deployment branch, configure required
+approval where available, and store the dedicated JWK as the environment secret `signing_key`.
+Declare the secret by name in the caller even if it has no repository-level value.
+
+```yaml
+with:
+  module_path: submodules/logos-chat-module
+  variants: "darwin-arm64,linux-amd64"
+  require_all_variants: true
+  publish_environment: release
+  expected_signer_did: did:jwk:<public-did>
+  signing_mode: inline
+secrets:
+  signing_key: ${{ secrets.signing_key }}
+```
+
+Each job builds once, verifies both variants, signs within the approved release job and publishes.
+Use a dedicated package-signing key, not a wallet or GitHub login key. Do not pass keys as workflow inputs.
+
 ### Runners
 
 Every job runs on a GitHub-hosted runner unless you say otherwise:
